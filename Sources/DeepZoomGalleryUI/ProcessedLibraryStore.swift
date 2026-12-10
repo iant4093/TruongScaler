@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import os
 import CoreIngestion
 import TruongScalerCore
 
@@ -404,10 +405,24 @@ actor ProcessedLibraryStore {
     }
 
     nonisolated static func hash(_ url: URL) throws -> String {
+        // Opening, saving and trashing verify the same large files several times in a row. A file
+        // whose device, inode, size, modification and status-change times are unchanged keeps its
+        // verified digest.
+        let identityBefore = FileIdentity(url)
+        if let identityBefore, let cached = FileIdentity.verifiedDigests.withLock({ $0[url.path] }), cached.identity == identityBefore {
+            return cached.digest
+        }
         let reader = try FileHandle(forReadingFrom: url); defer { try? reader.close() }
         var digest = SHA256()
         while let data = try reader.read(upToCount: 1024 * 1024), !data.isEmpty { digest.update(data: data) }
-        return digest.finalize().map { String(format: "%02x", $0) }.joined()
+        let result = digest.finalize().map { String(format: "%02x", $0) }.joined()
+        if let identityBefore, FileIdentity(url) == identityBefore {
+            FileIdentity.verifiedDigests.withLock { cache in
+                if cache.count >= 256 { cache.removeAll() }
+                cache[url.path] = VerifiedDigest(identity: identityBefore, digest: result)
+            }
+        }
+        return result
     }
 
     nonisolated static func coordinatedWrite<T>(_ root: URL, _ body: (URL) throws -> T) throws -> T {
@@ -419,4 +434,37 @@ actor ProcessedLibraryStore {
         guard let result else { throw ProcessedLibraryError.unreadableFolder }
         return try result.get()
     }
+}
+
+/// What changes whenever a file's bytes are replaced or rewritten.
+struct FileIdentity: Equatable, Sendable {
+    let device: Int64
+    let inode: UInt64
+    let size: Int64
+    let modifiedSeconds: Int
+    let modifiedNanoseconds: Int
+    /// Status-change time: set by the system on every write or attribute change, so a rewrite that
+    /// restores the old size and modification date is still detected.
+    let changedSeconds: Int
+    let changedNanoseconds: Int
+
+    init?(_ url: URL) {
+        var info = stat()
+        guard stat(url.path, &info) == 0 else { return nil }
+        device = Int64(info.st_dev)
+        inode = UInt64(info.st_ino)
+        size = Int64(info.st_size)
+        modifiedSeconds = Int(info.st_mtimespec.tv_sec)
+        modifiedNanoseconds = Int(info.st_mtimespec.tv_nsec)
+        changedSeconds = Int(info.st_ctimespec.tv_sec)
+        changedNanoseconds = Int(info.st_ctimespec.tv_nsec)
+    }
+
+    /// Digests verified by `ProcessedLibraryStore.hash`, keyed by path.
+    static let verifiedDigests = OSAllocatedUnfairLock<[String: VerifiedDigest]>(initialState: [:])
+}
+
+struct VerifiedDigest: Sendable {
+    let identity: FileIdentity
+    let digest: String
 }

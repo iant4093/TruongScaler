@@ -103,11 +103,7 @@ actor CachingStudioImageDecoder: StudioImageDecoding {
 
     private nonisolated static func contentDigest(at url: URL, io: BlockingIOOwner) async throws -> String {
         try await io.run {
-            let file = try FileHandle(forReadingFrom: url)
-            defer { try? file.close() }
-            var sha = SHA256()
-            while let bytes = try file.read(upToCount: 1024 * 1024), !bytes.isEmpty { sha.update(data: bytes) }
-            return sha.finalize().map { String(format: "%02x", $0) }.joined()
+            try ProcessedLibraryStore.hash(url)
         }
     }
 }

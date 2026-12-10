@@ -342,7 +342,10 @@ public actor TiledPipelineExecutor {
     private let checkpointStore: JobCheckpointStore
     private let colorProcessor: MetalColorProcessor
     private var isBackgroundMode: Bool = false {
-        didSet { backgroundDecodeFlag.withLock { $0 = isBackgroundMode } }
+        didSet {
+            let value = isBackgroundMode
+            backgroundDecodeFlag.withLock { $0 = value }
+        }
     }
     /// Read synchronously by the strip decoder, which runs off this actor.
     private let backgroundDecodeFlag = OSAllocatedUnfairLock(initialState: false)

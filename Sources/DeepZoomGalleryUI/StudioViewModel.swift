@@ -728,6 +728,8 @@ public final class StudioViewModel {
     private var jobStartedAt: Date?
     private var lastProgressDiagnosticAt: Date?
     private var lastCoordinatorProgressAt: Date?
+    /// Last time an intra-tile phase change was published to the UI (see `applyProgress`).
+    private var lastUIProgressPublishAt: Date?
     private var lastCoordinatorCompletedTiles: Int = -1
     private var activeJobID: UUID?
     private var terminalProgressGeneration: UInt64?
@@ -756,6 +758,15 @@ public final class StudioViewModel {
     private var stopRequestedForJobGeneration: UInt64?
 
     private let displayPreviewReader = ImageIOThumbnailReader()
+    /// How long an input photo must stay selected before its full decode starts (production only).
+    var inputBrowseSettleDelay: Duration = .zero
+    /// Grid thumbnails already read this session. Lazy grid cells reload on every reappearance, and
+    /// a RAW without an embedded preview costs a full RAW render each time.
+    private let libraryThumbnailCache: NSCache<NSString, CGImage> = {
+        let cache = NSCache<NSString, CGImage>()
+        cache.totalCostLimit = 48 * 1_024 * 1_024
+        return cache
+    }()
     private var inputContentRevision: UInt64 = 0
     private let defaults: UserDefaults
     private var didAttemptBookmarkRestore = false
@@ -812,6 +823,7 @@ public final class StudioViewModel {
             defaults: defaults,
             requiresOutputFolder: requiresOutputFolder
         )
+        inputBrowseSettleDelay = .milliseconds(300)
     }
 
     /// Files the executor writes for one job. Each name carries its job ID.
@@ -1617,6 +1629,9 @@ public final class StudioViewModel {
         maxPixelSize: Int = 256
     ) async -> CGImage? {
         guard let selection = item.collection == .input ? librarySession : outputSession else { return nil }
+        let keyText = "\(item.collection.rawValue)|\(item.fileURL.path)|\(item.byteCount)|\(item.capturedAt.timeIntervalSinceReferenceDate)|\(maxPixelSize)"
+        let cacheKey = NSString(string: keyText)
+        if let cached = libraryThumbnailCache.object(forKey: cacheKey) { return cached }
 
         libraryOperationCount += 1
         selection.activeOperations += 1
@@ -1640,6 +1655,9 @@ public final class StudioViewModel {
         guard !Task.isCancelled,
               !selection.releaseRequested,
               (item.collection == .input ? librarySession : outputSession) === selection else { return nil }
+        if let image {
+            libraryThumbnailCache.setObject(image, forKey: cacheKey, cost: image.bytesPerRow * image.height)
+        }
         return image
     }
 
@@ -1823,6 +1841,13 @@ public final class StudioViewModel {
 
         // Wait for any owned execution to reach its stable boundary before replacing mapped paths.
         await drainExecutionForSessionChange()
+
+        // Browsing inputs shows the ImageIO preview at once. Let a quick swipe settle before the
+        // full-resolution decode starts, so photos only swiped past are never decoded.
+        if savedResult == nil, !legacyOutput, handoff == nil, inputBrowseSettleDelay > .zero,
+           generation == sessionGeneration {
+            try? await Task.sleep(for: inputBrowseSettleDelay)
+        }
 
         // Revalidate BEFORE mutating any current UI/ownership flags: a stale operation must mutate
         // nothing. Only the current ingest may clear the stopping/processing state it superseded.
@@ -2197,15 +2222,28 @@ public final class StudioViewModel {
         if !isStopping {
             currentStage = update.stage
         }
-        latestProgress = update
+        // The executor reports several phase changes per tile; every publish re-runs the library and
+        // viewer bodies. Publish tile commits, total changes, the long model phases and terminal
+        // phases at once, and the short intra-tile phases at most four times a second.
+        let uiNow = Date()
+        let uiDue = lastUIProgressPublishAt.map { uiNow.timeIntervalSince($0) >= 0.25 } ?? true
+        if latestProgress == nil || uiDue
+            || update.completedTiles != latestProgress?.completedTiles
+            || update.totalTiles != latestProgress?.totalTiles
+            || (update.phase != latestProgress?.phase
+                && (update.phase == .preparingModels || update.phase == .predictingSuperResolution))
+            || update.phase == .completed || update.phase == .failed || update.phase == .paused {
+            latestProgress = update
+            lastUIProgressPublishAt = uiNow
+        }
         if let elapsed = update.elapsedSeconds, elapsed > processingElapsedSeconds {
             processingElapsedSeconds = elapsed
         }
         recordProgressDiagnosticIfNeeded(update)
         // ActivityKit/NSProgress updates are comparatively expensive and were observed spamming the
         // console. Forward a real update when a tile is durably committed, at most once per second for
-        // intra-tile phase changes, and always forward terminal state. UI progress above is not
-        // throttled; Stop/error/completion use their own immediate coordinator paths.
+        // intra-tile phase changes, and always forward terminal state. UI progress above has its own
+        // lighter throttle; Stop/error/completion use their own immediate coordinator paths.
         let now = Date()
         let terminal = update.phase == .completed || update.phase == .failed
         let committedChanged = update.completedTiles != lastCoordinatorCompletedTiles
