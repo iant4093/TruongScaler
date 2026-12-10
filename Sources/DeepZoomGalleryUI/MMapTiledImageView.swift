@@ -54,8 +54,11 @@ public final class MMapTiledImageView: UIView, @unchecked Sendable {
         self.backgroundColor = .black
         self.contentScaleFactor = 1.0
         self.tiledLayer.tileSize = CGSize(width: 512, height: 512)
-        self.tiledLayer.levelsOfDetail = 5
-        self.tiledLayer.levelsOfDetailBias = 4 // Up to 16x zoom
+        // 4 magnified levels (up to 16x) plus 1x and six reduced levels down to 1/64, so the
+        // fit-to-screen view of a 48 MP result draws a handful of small tiles instead of every
+        // full-resolution tile.
+        self.tiledLayer.levelsOfDetail = 11
+        self.tiledLayer.levelsOfDetailBias = 4
     }
 
     @available(*, unavailable)
@@ -130,6 +133,20 @@ public final class MMapTiledImageView: UIView, @unchecked Sendable {
                 | CGBitmapInfo.byteOrder16Little.rawValue
                 | CGBitmapInfo.floatComponents.rawValue
         )
+
+        let deviceScale = min(abs(ctx.ctm.a), abs(ctx.ctm.d))
+        if deviceScale.isFinite, deviceScale > 0, deviceScale < 0.75 {
+            Self.drawReducedLevel(
+                config: config,
+                outX: outX, outY: outY, outW: outW, outH: outH,
+                clipRect: clipRect,
+                deviceScale: deviceScale,
+                in: ctx,
+                colorSpace: colorSpace,
+                bitmapInfo: bitmapInfo
+            )
+            return
+        }
 
         switch config.renderMode {
         case .upscaledWithLiveGrain:
@@ -233,6 +250,81 @@ public final class MMapTiledImageView: UIView, @unchecked Sendable {
             ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: drawRect.width, height: drawRect.height))
             ctx.restoreGState()
         }
+    }
+
+    /// Zoomed-out tile: box-filter the canvas straight to the tile's device resolution instead of
+    /// rendering the whole clip at full resolution. Grain is invisible at these scales, so it is
+    /// skipped. Memory per tile stays bounded by the tile size, not the clip size.
+    nonisolated private static func drawReducedLevel(
+        config: RenderConfiguration,
+        outX: Int, outY: Int, outW: Int, outH: Int,
+        clipRect: CGRect,
+        deviceScale: CGFloat,
+        in ctx: CGContext,
+        colorSpace: CGColorSpace,
+        bitmapInfo: CGBitmapInfo
+    ) {
+        let targetW = max(1, Int((CGFloat(outW) * deviceScale).rounded(.up)))
+        let targetH = max(1, Int((CGFloat(outH) * deviceScale).rounded(.up)))
+        guard targetW <= 8_192, targetH <= 8_192 else { return }
+        let stepX = Double(outW) / Double(targetW)
+        let stepY = Double(outH) / Double(targetH)
+        let samplesX = min(4, max(1, Int(stepX.rounded(.up))))
+        let samplesY = min(4, max(1, Int(stepY.rounded(.up))))
+        let useOriginal = config.renderMode == .originalNearestNeighbor
+        let canvas = useOriginal ? config.sourceBuffer : config.hatOutputBuffer
+        let divisor = useOriginal ? max(1, config.scaleFactor) : 1
+        let inverseCount = 1 / Float(samplesX * samplesY)
+
+        let rowBytes = targetW * 8
+        let byteCount = rowBytes * targetH
+        let tempBuf = UnsafeMutableRawPointer.allocate(byteCount: byteCount, alignment: 64)
+        defer { tempBuf.deallocate() }
+
+        for ty in 0..<targetH {
+            let row = tempBuf.advanced(by: ty * rowBytes).assumingMemoryBound(to: Float16.self)
+            for tx in 0..<targetW {
+                var r: Float = 0, g: Float = 0, b: Float = 0, a: Float = 0
+                for sy in 0..<samplesY {
+                    let y = outY + Int((Double(ty) + (Double(sy) + 0.5) / Double(samplesY)) * stepY)
+                    for sx in 0..<samplesX {
+                        let x = outX + Int((Double(tx) + (Double(sx) + 0.5) / Double(samplesX)) * stepX)
+                        let pixel = canvas.unsafePixelPointer(x: x / divisor, y: y / divisor)
+                        r += Float(pixel[0])
+                        g += Float(pixel[1])
+                        b += Float(pixel[2])
+                        a += Float(pixel[3])
+                    }
+                }
+                row[tx * 4] = Float16(r * inverseCount)
+                row[tx * 4 + 1] = Float16(g * inverseCount)
+                row[tx * 4 + 2] = Float16(b * inverseCount)
+                row[tx * 4 + 3] = Float16(a * inverseCount)
+            }
+        }
+
+        let data = Data(bytes: tempBuf, count: byteCount)
+        guard let provider = CGDataProvider(data: data as CFData),
+              let cgImage = CGImage(
+                  width: targetW,
+                  height: targetH,
+                  bitsPerComponent: 16,
+                  bitsPerPixel: 64,
+                  bytesPerRow: rowBytes,
+                  space: colorSpace,
+                  bitmapInfo: bitmapInfo,
+                  provider: provider,
+                  decode: nil,
+                  shouldInterpolate: true,
+                  intent: .defaultIntent
+              ) else { return }
+
+        ctx.saveGState()
+        ctx.interpolationQuality = .medium
+        ctx.translateBy(x: clipRect.minX, y: clipRect.maxY)
+        ctx.scaleBy(x: 1.0, y: -1.0)
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: clipRect.width, height: clipRect.height))
+        ctx.restoreGState()
     }
 }
 #endif

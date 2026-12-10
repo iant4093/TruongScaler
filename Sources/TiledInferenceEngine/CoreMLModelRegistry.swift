@@ -93,6 +93,8 @@ public actor CoreMLModelRegistry {
     /// would lose HAT-S's GPU eligibility when the same registry also serves QuickSRNet/EDSR.
     private var requestedComputeUnits: MLComputeUnits
     private var firstPredictionRecorded: Set<CoreMLModelIdentifier> = []
+    /// Models whose GPU request failed to load or predict on this device; they stay on CPU+NE.
+    private var gpuFallbackModels: Set<CoreMLModelIdentifier> = []
     private let customSearchDirectories: [URL]
     private let searchDirectories: [URL]
     public nonisolated let availabilityPolicy: ModelAvailabilityPolicy
@@ -188,7 +190,9 @@ public actor CoreMLModelRegistry {
     }
 
     public func currentUnits(for modelID: CoreMLModelIdentifier = .quickSRx2_256) -> MLComputeUnits {
-        effectiveComputeUnits(for: requestedComputeUnits, modelID: modelID)
+        let units = effectiveComputeUnits(for: requestedComputeUnits, modelID: modelID)
+        if gpuFallbackModels.contains(modelID), usesGPU(units) { return .cpuAndNeuralEngine }
+        return units
     }
 
     /// Lossless request for the executor's revision-protected policy publication. This does not
@@ -339,7 +343,7 @@ public actor CoreMLModelRegistry {
                          "correlationID": correlationID?.uuidString ?? "unattributed",
                          "availableMemoryMiB": "\(HardwareTelemetry.currentAvailableMemoryBytes() / 1_048_576)"])
         }
-        let model = try loadModel(at: modelURL, modelID: modelID, tileIndex: tileIndex)
+        var model = try loadModelFallingBackFromGPU(at: modelURL, modelID: modelID, tileIndex: tileIndex)
         let loadSeconds = Double(DispatchTime.now().uptimeNanoseconds &- loadStart) / 1_000_000_000.0
         if !wasLoaded {
             Diagnostics.shared.record(category: .model, level: .notice,
@@ -354,16 +358,35 @@ public actor CoreMLModelRegistry {
                 fields: ["model": modelID.rawValue, "correlationID": correlationID?.uuidString ?? "unattributed"])
         }
         let predictionStart = DispatchTime.now().uptimeNanoseconds
-        let prediction = try runPrediction(
-            model: model,
-            modelID: modelID,
-            inputPlanarFP16: inputPlanarFP16,
-            inputHeight: inputHeight,
-            inputWidth: inputWidth,
-            outputHeight: outputHeight,
-            outputWidth: outputWidth,
-            tileIndex: tileIndex
-        )
+        let prediction: [Float16]
+        do {
+            prediction = try runPrediction(
+                model: model,
+                modelID: modelID,
+                inputPlanarFP16: inputPlanarFP16,
+                inputHeight: inputHeight,
+                inputWidth: inputWidth,
+                outputHeight: outputHeight,
+                outputWidth: outputWidth,
+                tileIndex: tileIndex
+            )
+        } catch {
+            // A GPU execution plan can fail on some phones (or after a GPU loss); retry this
+            // tile once on CPU+NE and keep that model there for the rest of the session.
+            guard usesGPU(currentUnits(for: modelID)), !gpuFallbackModels.contains(modelID) else { throw error }
+            recordGPUFallback(modelID: modelID, stage: "predict", error: error)
+            model = try loadModel(at: modelURL, modelID: modelID, tileIndex: tileIndex)
+            prediction = try runPrediction(
+                model: model,
+                modelID: modelID,
+                inputPlanarFP16: inputPlanarFP16,
+                inputHeight: inputHeight,
+                inputWidth: inputWidth,
+                outputHeight: outputHeight,
+                outputWidth: outputWidth,
+                tileIndex: tileIndex
+            )
+        }
         let predictionSeconds = Double(DispatchTime.now().uptimeNanoseconds &- predictionStart) / 1_000_000_000.0
         if !firstPredictionRecorded.contains(modelID) {
             firstPredictionRecorded.insert(modelID)
@@ -433,6 +456,9 @@ public actor CoreMLModelRegistry {
         if let alreadyLoaded = loadedModels[modelID] {
             return alreadyLoaded
         }
+        // One model at a time: a cancelled or failed job never reaches the executor's unload, and
+        // HAT-S 192 and 256 together would hold two large weight sets on a 3-4 GB phone.
+        loadedModels.removeAll()
         let configuration = MLModelConfiguration()
         configuration.computeUnits = currentUnits(for: modelID)
         do {
@@ -541,6 +567,36 @@ public actor CoreMLModelRegistry {
     }
 
     // MARK: - Prediction
+
+    private func loadModelFallingBackFromGPU(
+        at compiledURL: URL,
+        modelID: CoreMLModelIdentifier,
+        tileIndex: Int
+    ) throws -> MLModel {
+        do {
+            return try loadModel(at: compiledURL, modelID: modelID, tileIndex: tileIndex)
+        } catch {
+            guard usesGPU(currentUnits(for: modelID)), !gpuFallbackModels.contains(modelID) else { throw error }
+            recordGPUFallback(modelID: modelID, stage: "load", error: error)
+            return try loadModel(at: compiledURL, modelID: modelID, tileIndex: tileIndex)
+        }
+    }
+
+    private nonisolated func usesGPU(_ units: MLComputeUnits) -> Bool {
+        units == .all || units == .cpuAndGPU
+    }
+
+    private func recordGPUFallback(modelID: CoreMLModelIdentifier, stage: String, error: Error) {
+        gpuFallbackModels.insert(modelID)
+        loadedModels[modelID] = nil
+        Diagnostics.shared.record(
+            category: .model,
+            level: .warning,
+            code: "model.gpu_fallback",
+            message: "GPU request failed; continuing on CPU+NE",
+            fields: ["model": modelID.rawValue, "stage": stage, "error": String(describing: error)]
+        )
+    }
 
     private func runPrediction(
         model: MLModel,

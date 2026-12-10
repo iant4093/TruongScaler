@@ -1,6 +1,7 @@
 import Foundation
 import CoreML
 import Darwin
+import os
 import TruongScalerCore
 import MMapCanvas
 import CoreIngestion
@@ -340,7 +341,11 @@ public actor TiledPipelineExecutor {
     private let modelRegistry: CoreMLModelRegistry
     private let checkpointStore: JobCheckpointStore
     private let colorProcessor: MetalColorProcessor
-    private var isBackgroundMode: Bool = false
+    private var isBackgroundMode: Bool = false {
+        didSet { backgroundDecodeFlag.withLock { $0 = isBackgroundMode } }
+    }
+    /// Read synchronously by the strip decoder, which runs off this actor.
+    private let backgroundDecodeFlag = OSAllocatedUnfairLock(initialState: false)
     private var pauseRequested: Bool = false
     /// The run that issued the currently queued pause. `nil` means an unscoped Stop/test request.
     private var pauseRequestedByOwner: ExecutionPauseOwner?
@@ -855,12 +860,14 @@ public actor TiledPipelineExecutor {
             }
 
             let decodeStart = ContinuousClock.now
+            let backgroundFlag = backgroundDecodeFlag
             let decoded = try await Self.stage1IOOwner.run {
                 try UniversalStripDecoder.decodeToMMap(
                     imageURL: config.sourceImageURL,
                     destinationMMapURL: sourceURL,
                     stripHeight: UniversalStripDecoder.defaultStripHeight,
-                    progressHandler: decodeProgressHandler
+                    progressHandler: decodeProgressHandler,
+                    useSoftwareRenderer: { backgroundFlag.withLock { $0 } }
                 )
             }
             let decodeSeconds = Self.seconds(from: decodeStart.duration(to: .now))
