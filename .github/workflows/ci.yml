@@ -42,7 +42,8 @@ jobs:
   logic:
     name: SwiftLint and portable tests
     runs-on: xcode-27
-    timeout-minutes: 20
+    # The portable suite alone takes 17 to 19 minutes on these runners.
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
