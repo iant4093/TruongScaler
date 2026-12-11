@@ -64,14 +64,15 @@ jobs:
   native:
     name: Native Simulator tests
     runs-on: xcode-27
-    timeout-minutes: 95
+    timeout-minutes: 125
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - name: Native Simulator tests
-        # Cold HAT-S CPU specialization and full photo-quality cases exceeded 60 minutes.
-        timeout-minutes: 90
+        # Cold HAT-S CPU specialization and full photo-quality cases exceeded 60 minutes, and
+        # normal runs take 66 to 90 minutes depending on the runner.
+        timeout-minutes: 120
         run: bash scripts/test.sh native
       - name: Upload native results and logs
         if: always()
