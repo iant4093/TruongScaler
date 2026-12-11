@@ -153,9 +153,15 @@ public struct LibraryScreen: View {
                                             }
                                         }
                                         .disabled(viewModel.isProcessing || viewModel.isBatchProcessing || viewModel.isManagingOutput || pendingTrash != nil)
-                                        .background { GeometryReader { proxy in
-                                            Color.clear.preference(key: GalleryCellFrames.self, value: [item.id: proxy.frame(in: .named("gallery-selection"))])
-                                        } }
+                                        .background {
+                                            // Cell frames are only needed for drag-select. Reporting them
+                                            // all the time re-ran this whole screen as rows scrolled in.
+                                            if isSelecting {
+                                                GeometryReader { proxy in
+                                                    Color.clear.preference(key: GalleryCellFrames.self, value: [item.id: proxy.frame(in: .named("gallery-selection"))])
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                                 .padding(.horizontal, 3)
@@ -178,7 +184,7 @@ public struct LibraryScreen: View {
                 .coordinateSpace(name: "gallery-selection")
                 .onPreferenceChange(GalleryCellFrames.self) { selectionFrames = $0 }
                 .background {
-                    GallerySelectionGesture(frames: selectionFrames, orderedIDs: viewModel.visibleDaySections.flatMap(\.items).map(\.id),
+                    GallerySelectionGesture(frames: selectionFrames, orderedIDs: isSelecting ? viewModel.visibleDaySections.flatMap(\.items).map(\.id) : [],
                         selectedIDs: $selectedIDs, context: viewModel.gallerySelectionContext,
                         isEnabled: isSelecting && !viewModel.isProcessing && !viewModel.isBatchProcessing && !viewModel.isManagingOutput && pendingTrash == nil)
                 }

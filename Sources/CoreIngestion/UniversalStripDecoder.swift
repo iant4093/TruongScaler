@@ -52,7 +52,8 @@ public struct UniversalStripDecoder: Sendable {
         destinationMMapURL: URL,
         stripHeight: Int = defaultStripHeight,
         progressHandler: (@Sendable (Double) -> Void)? = nil,
-        deleteDestinationOnDeinit: Bool = false
+        deleteDestinationOnDeinit: Bool = false,
+        useSoftwareRenderer: (@Sendable () -> Bool)? = nil
     ) throws -> DecodedSourceResult {
         // Rendering is lazy. Mapping the input file as the output would truncate it before CoreImage
         // reads its pixels, including when the two paths are aliases through a symlink or hard link.
@@ -136,6 +137,10 @@ public struct UniversalStripDecoder: Sendable {
             .cacheIntermediates: false,
             .allowLowPower: false,
         ])
+        // iOS refuses GPU work from a backgrounded app and CoreImage then leaves the strip
+        // unwritten without an error. Strips rendered while the app is in the background use a
+        // CPU context with the same working format instead.
+        var softwareContext: CIContext?
 
         // Disk writes/flushes are serialized through a decoder-owned BlockingIOOwner so page faults and
         // msync() never block the Swift concurrency cooperative pool.
@@ -166,8 +171,22 @@ public struct UniversalStripDecoder: Sendable {
             )
 
             // Top-down raster row [startY] maps to CoreImage's bottom-left Y coordinate [ciY].
+            let renderContext: CIContext
+            if useSoftwareRenderer?() == true {
+                let context = softwareContext ?? CIContext(options: [
+                    .workingFormat: CIFormat.RGBAh,
+                    .workingColorSpace: linearDisplayP3,
+                    .outputColorSpace: linearDisplayP3,
+                    .cacheIntermediates: false,
+                    .useSoftwareRenderer: true,
+                ])
+                softwareContext = context
+                renderContext = context
+            } else {
+                renderContext = ciContext
+            }
             autoreleasepool {
-                ciContext.render(
+                renderContext.render(
                     normalizedImage,
                     toBitmap: stripPointer,
                     rowBytes: stripRowBytes,

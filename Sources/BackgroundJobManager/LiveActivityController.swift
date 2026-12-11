@@ -277,7 +277,7 @@ public final class LiveActivityController: LiveActivityControlling {
     public private(set) var lastKnownState: UpscaleActivityAttributes.ContentState?
     private var lastUpdateTimestamp: ContinuousClock.Instant?
     private var activityStartedAt: Date?
-    private let minimumUpdateInterval: Duration = .milliseconds(450)
+    private let minimumUpdateInterval: Duration = .seconds(2)
 
     /// Number of progress pushes that were not dropped by the 450 ms throttle. Internal so the
     /// macOS unit tests can verify throttling without ActivityKit.

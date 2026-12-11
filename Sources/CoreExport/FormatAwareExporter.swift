@@ -39,6 +39,8 @@ public struct FormatAwareExporter: Sendable {
     /// A rendered R/G/B component above this value is extended-range (HDR) content.
     /// The small tolerance absorbs Float16 quantization of nominally SDR samples.
     public static let hdrComponentThreshold: Float = 1.0 + 1e-4
+    /// Largest enlargement overshoot accepted as SDR when the source itself had no headroom.
+    static let sdrSourceOvershootLimit: Float = 2.0
 
     /// Artifact-derived effective scale factor used for metadata, DNG pipeline tags and filenames.
     ///
@@ -137,11 +139,19 @@ public struct FormatAwareExporter: Sendable {
             outputBuffer: artifacts.outputBuffer,
             progressHandler: prePassProgress
         )
+        // An SDR source cannot gain real highlights from 2x enlargement. Bicubic chroma recombination
+        // (bounded at 1.2 in the normalized log domain, about 1.8 linear) and Lanczos grain ringing
+        // can still push edge pixels slightly above 1.0. Treat those as SDR so ordinary photos keep
+        // their SDR export (PNG would otherwise be refused); SDR encoders clamp to [0, 1].
+        let sourceIsSDR = artifacts.checkpoint.globalMaxLinearComponent <= hdrComponentThreshold
+            && (artifacts.metadata.linearHeadroomScale ?? 1) <= hdrComponentThreshold
         let isHDRContent = peak.value > hdrComponentThreshold
+            && !(sourceIsSDR && peak.value <= sdrSourceOvershootLimit)
+        let representedPeak = isHDRContent ? peak.value : min(peak.value, 1)
         // Headroom recorded/forwarded for this export. For DNG the branch below replaces this with
         // the builder-resolved value that is actually written (1 for SDR, H for the Float16 HDR
         // profile), so the handoff state cannot disagree with the embedded file.
-        var dngHeadroomScale = max(1, peak.value)
+        var dngHeadroomScale = max(1, representedPeak)
         let encodeProgress: (@Sendable (Double) -> Void)?
         if let progressHandler {
             encodeProgress = { fraction in
@@ -164,7 +174,7 @@ public struct FormatAwareExporter: Sendable {
                 stagingURL: stagingURL,
                 grainAmount: grainAmount,
                 scaleFactor: scaleFactor,
-                outputPeak: peak.value,
+                outputPeak: representedPeak,
                 isHDRContent: isHDRContent,
                 progressHandler: encodeProgress
             )
@@ -207,7 +217,7 @@ public struct FormatAwareExporter: Sendable {
         return ExportResult(
             url: destinationURL,
             format: resultFormat,
-            finalLinearPeak: peak.value,
+            finalLinearPeak: representedPeak,
             actualScaleFactor: scaleFactor,
             dngHeadroomScale: dngHeadroomScale,
             isHDR: isHDRContent
@@ -1103,6 +1113,7 @@ private final class RasterStreamProviderContext: @unchecked Sendable {
     private let scratchByteCount: Int
     private let lock = NSLock()
     private var lastReportedRow: Int = -1
+    private var cachedStripStart: Int?
 
     init(
         sourceBuffer: MMapBuffer,
@@ -1169,10 +1180,16 @@ private final class RasterStreamProviderContext: @unchecked Sendable {
         var written = 0
         var row = startRow
         while row < endRow {
-            let rows = min(rowsPerStrip, endRow - row)
-            renderAndEncode(startRow: row, rowCount: rows)
+            // Strips sit on a fixed grid and the last one stays cached, so an encoder that reads in
+            // pieces smaller than a strip does not pay for rendering (and grain-blending) it again.
+            let stripStart = (row / rowsPerStrip) * rowsPerStrip
+            let rows = min(rowsPerStrip, height - stripStart)
+            if cachedStripStart != stripStart {
+                renderAndEncode(startRow: stripStart, rowCount: rows)
+                cachedStripStart = stripStart
+            }
 
-            let chunkStart = row * rowBytes
+            let chunkStart = stripStart * rowBytes
             let chunkEnd = chunkStart + rows * rowBytes
             let copyStart = max(byteOffset, chunkStart)
             let copyEnd = min(requestedEnd, chunkEnd)
@@ -1185,7 +1202,7 @@ private final class RasterStreamProviderContext: @unchecked Sendable {
                 )
                 written += copyEnd - copyStart
             }
-            row += rows
+            row = stripStart + rows
         }
 
         reportProgress(rowsCompleted: endRow)

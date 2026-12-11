@@ -172,8 +172,12 @@ struct ImageIOThumbnailReader: StudioThumbnailReading {
                 guard !cancelled.withLock({ $0 }) else { return nil }
                 return autoreleasepool { () -> CGImage? in
                     guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+                    // Embedded thumbnails are often 160-320 px. Grid cells may use them, but a
+                    // large display preview must come from the full image or it shows up blurry.
+                    let fromFullImage = maxPixelSize > 512
                     let options: [CFString: Any] = [
-                        kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
+                        kCGImageSourceCreateThumbnailFromImageIfAbsent: !fromFullImage,
+                        kCGImageSourceCreateThumbnailFromImageAlways: fromFullImage,
                         kCGImageSourceShouldCacheImmediately: true,
                         kCGImageSourceCreateThumbnailWithTransform: true,
                         kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
@@ -724,6 +728,8 @@ public final class StudioViewModel {
     private var jobStartedAt: Date?
     private var lastProgressDiagnosticAt: Date?
     private var lastCoordinatorProgressAt: Date?
+    /// Last time an intra-tile phase change was published to the UI (see `applyProgress`).
+    private var lastUIProgressPublishAt: Date?
     private var lastCoordinatorCompletedTiles: Int = -1
     private var activeJobID: UUID?
     private var terminalProgressGeneration: UInt64?
@@ -752,6 +758,15 @@ public final class StudioViewModel {
     private var stopRequestedForJobGeneration: UInt64?
 
     private let displayPreviewReader = ImageIOThumbnailReader()
+    /// How long an input photo must stay selected before its full decode starts (production only).
+    var inputBrowseSettleDelay: Duration = .zero
+    /// Grid thumbnails already read this session. Lazy grid cells reload on every reappearance, and
+    /// a RAW without an embedded preview costs a full RAW render each time.
+    private let libraryThumbnailCache: NSCache<NSString, CGImage> = {
+        let cache = NSCache<NSString, CGImage>()
+        cache.totalCostLimit = 48 * 1_024 * 1_024
+        return cache
+    }()
     private var inputContentRevision: UInt64 = 0
     private let defaults: UserDefaults
     private var didAttemptBookmarkRestore = false
@@ -773,6 +788,18 @@ public final class StudioViewModel {
         let dir = workingDirectory ?? FileManager.default.temporaryDirectory
             .appendingPathComponent("TruongScalerWorkspace", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        if workingDirectory == nil {
+            // Nothing resumes a job across launches, so every canvas, checkpoint, journal and staging
+            // file left by an earlier process (stopped, failed or killed) is dead weight on disk.
+            Self.discardWorkspaceFiles(in: dir, prefixes: Self.launchDiscardPrefixes)
+            // Photos received from TruongNoiser are private copies used only while they are open
+            // (a processed result archives its own original in the output folder). This runs before
+            // any incoming handoff of this launch is accepted.
+            if let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+                Self.discardWorkspaceFiles(in: support.appendingPathComponent("TruongScaler/ImportedHandoffs", isDirectory: true),
+                    prefixes: ["import_"])
+            }
+        }
 
         let registry = CoreMLModelRegistry(availabilityPolicy: .requireProductionModels)
         let store = JobCheckpointStore(directory: dir)
@@ -796,6 +823,29 @@ public final class StudioViewModel {
             defaults: defaults,
             requiresOutputFolder: requiresOutputFolder
         )
+        inputBrowseSettleDelay = .milliseconds(300)
+    }
+
+    /// Files the executor writes for one job. Each name carries its job ID.
+    nonisolated static let jobWorkspacePrefixes = ["source_", "output_", "metadata_", "checkpoint_", "journal_"]
+    /// Job files plus the private decode/publish/handoff staging names, all unused after a relaunch.
+    nonisolated static let launchDiscardPrefixes = jobWorkspacePrefixes
+        + ["preview_", "preview-", "before-", "publish-", "handoff_"]
+
+    /// Removes private workspace files. Only job and staging names are touched, and an open mapping
+    /// keeps its bytes readable after unlinking, so a displayed result stays viewable until released.
+    nonisolated static func discardWorkspaceFiles(in directory: URL, prefixes: [String], jobID: UUID? = nil) {
+        let fileManager = FileManager.default
+        guard let entries = try? fileManager.contentsOfDirectory(atPath: directory.path) else { return }
+        for name in entries where prefixes.contains(where: { name.hasPrefix($0) }) {
+            if let jobID, !name.contains(jobID.uuidString) { continue }
+            try? fileManager.removeItem(at: directory.appendingPathComponent(name))
+        }
+    }
+
+    private func discardJobFiles(_ jobID: UUID?) {
+        guard let jobID else { return }
+        Self.discardWorkspaceFiles(in: workingDirectory, prefixes: Self.jobWorkspacePrefixes, jobID: jobID)
     }
 
     /// Testable designated initializer: production defaults are supplied by the public convenience
@@ -1579,6 +1629,9 @@ public final class StudioViewModel {
         maxPixelSize: Int = 256
     ) async -> CGImage? {
         guard let selection = item.collection == .input ? librarySession : outputSession else { return nil }
+        let keyText = "\(item.collection.rawValue)|\(item.fileURL.path)|\(item.byteCount)|\(item.capturedAt.timeIntervalSinceReferenceDate)|\(maxPixelSize)"
+        let cacheKey = NSString(string: keyText)
+        if let cached = libraryThumbnailCache.object(forKey: cacheKey) { return cached }
 
         libraryOperationCount += 1
         selection.activeOperations += 1
@@ -1602,6 +1655,9 @@ public final class StudioViewModel {
         guard !Task.isCancelled,
               !selection.releaseRequested,
               (item.collection == .input ? librarySession : outputSession) === selection else { return nil }
+        if let image {
+            libraryThumbnailCache.setObject(image, forKey: cacheKey, cost: image.bytesPerRow * image.height)
+        }
         return image
     }
 
@@ -1786,6 +1842,13 @@ public final class StudioViewModel {
         // Wait for any owned execution to reach its stable boundary before replacing mapped paths.
         await drainExecutionForSessionChange()
 
+        // Browsing inputs shows the ImageIO preview at once. Let a quick swipe settle before the
+        // full-resolution decode starts, so photos only swiped past are never decoded.
+        if savedResult == nil, !legacyOutput, handoff == nil, inputBrowseSettleDelay > .zero,
+           generation == sessionGeneration {
+            try? await Task.sleep(for: inputBrowseSettleDelay)
+        }
+
         // Revalidate BEFORE mutating any current UI/ownership flags: a stale operation must mutate
         // nothing. Only the current ingest may clear the stopping/processing state it superseded.
         guard generation == sessionGeneration else {
@@ -1954,6 +2017,10 @@ public final class StudioViewModel {
               resetTask == nil,
               let session = sourceSession,
               session.generation == sessionGeneration else { return }
+
+        // The executor is idle here (guarded above). No job is ever resumed from disk, so earlier
+        // runs' canvases and checkpoints are released before this run allocates its own.
+        Self.discardWorkspaceFiles(in: workingDirectory, prefixes: Self.jobWorkspacePrefixes)
 
         isProcessing = true
         isStopping = false
@@ -2155,15 +2222,28 @@ public final class StudioViewModel {
         if !isStopping {
             currentStage = update.stage
         }
-        latestProgress = update
+        // The executor reports several phase changes per tile; every publish re-runs the library and
+        // viewer bodies. Publish tile commits, total changes, the long model phases and terminal
+        // phases at once, and the short intra-tile phases at most four times a second.
+        let uiNow = Date()
+        let uiDue = lastUIProgressPublishAt.map { uiNow.timeIntervalSince($0) >= 0.25 } ?? true
+        if latestProgress == nil || uiDue
+            || update.completedTiles != latestProgress?.completedTiles
+            || update.totalTiles != latestProgress?.totalTiles
+            || (update.phase != latestProgress?.phase
+                && (update.phase == .preparingModels || update.phase == .predictingSuperResolution))
+            || update.phase == .completed || update.phase == .failed || update.phase == .paused {
+            latestProgress = update
+            lastUIProgressPublishAt = uiNow
+        }
         if let elapsed = update.elapsedSeconds, elapsed > processingElapsedSeconds {
             processingElapsedSeconds = elapsed
         }
         recordProgressDiagnosticIfNeeded(update)
         // ActivityKit/NSProgress updates are comparatively expensive and were observed spamming the
         // console. Forward a real update when a tile is durably committed, at most once per second for
-        // intra-tile phase changes, and always forward terminal state. UI progress above is not
-        // throttled; Stop/error/completion use their own immediate coordinator paths.
+        // intra-tile phase changes, and always forward terminal state. UI progress above has its own
+        // lighter throttle; Stop/error/completion use their own immediate coordinator paths.
         let now = Date()
         let terminal = update.phase == .completed || update.phase == .failed
         let committedChanged = update.completedTiles != lastCoordinatorCompletedTiles
@@ -2317,6 +2397,9 @@ public final class StudioViewModel {
         self.isProcessing = false
         self.isStopping = false
         self.activeCoordinatorGeneration = nil
+        // The mapped canvases stay readable for viewing and re-export; their disk space returns as
+        // soon as this result is released.
+        discardJobFiles(artifacts.checkpoint.jobID)
         stopProgressTimer()
         publishTerminalProgress(phase: .completed, stage: .completed, generation: generation, artifacts: artifacts)
         Diagnostics.shared.record(
@@ -2366,6 +2449,7 @@ public final class StudioViewModel {
         self.isProcessing = false
         self.isStopping = false
         self.activeCoordinatorGeneration = nil
+        discardJobFiles(activeJobID)
         stopProgressTimer()
         publishTerminalProgress(phase: .failed, stage: .failed, generation: generation)
         Diagnostics.shared.recordError(
@@ -2446,6 +2530,7 @@ public final class StudioViewModel {
             self.isProcessing = false
             self.isStopping = false
             self.currentStage = .pausedOnDisk
+            self.discardJobFiles(self.activeJobID)
             self.stopProgressTimer()
             self.publishTerminalProgress(phase: .paused, stage: .pausedOnDisk, generation: owner.generation)
             Diagnostics.shared.record(

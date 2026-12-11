@@ -66,16 +66,27 @@ public struct HardwareTelemetry: Sendable {
         return ProcessInfo.processInfo.physicalMemory / 2
     }
 
-    public static func resolveDeviceTier(overrideAvailableBytes: UInt64? = nil) -> DeviceTier {
+    /// 3 GiB: HAT-S attention at 256 tiles needs far more working memory than QuickSRNet/EDSR,
+    /// so 4 GB iPhones (about 2.6-2.9 GiB available) run it at 192.
+    public static let hatTierAThresholdBytes: UInt64 = 3_221_225_472
+
+    public static func resolveDeviceTier(
+        overrideAvailableBytes: UInt64? = nil,
+        backbone: BackboneModelKind = .quickSRNet
+    ) -> DeviceTier {
         let bytes = overrideAvailableBytes ?? currentAvailableMemoryBytes()
-        return bytes >= tierAThresholdBytes ? .tierA_HighMemory : .tierB_ConstrainedMemory
+        let threshold = backbone == .hatSmall ? hatTierAThresholdBytes : tierAThresholdBytes
+        return bytes >= threshold ? .tierA_HighMemory : .tierB_ConstrainedMemory
     }
 
     public static func makeTileConfiguration(
         overrideAvailableBytes: UInt64? = nil,
         backbone: BackboneModelKind = .quickSRNet
     ) -> TileConfiguration {
-        TileConfiguration(tier: resolveDeviceTier(overrideAvailableBytes: overrideAvailableBytes), backbone: backbone)
+        TileConfiguration(
+            tier: resolveDeviceTier(overrideAvailableBytes: overrideAvailableBytes, backbone: backbone),
+            backbone: backbone
+        )
     }
 
     /// Computes 64-byte aligned row stride with overflow checking:
