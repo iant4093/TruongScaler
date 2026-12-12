@@ -114,6 +114,16 @@ final class CompanionHandoffViewModelTests: XCTestCase {
             requiresOutputFolder: outputRequired, resultStore: store)
     }
 
+    func testOnlyWellFormedHandoffLinksCanInterruptWork() {
+        let id = UUID().uuidString
+        XCTAssertTrue(StudioViewModel.isHandoffLink(URL(string: "truongscaler://handoff?id=\(id)")!))
+        for text in ["truongscaler://", "truongscaler://handoff", "truongscaler://handoff?id=nope",
+                     "truongscaler://other?id=\(id)", "truongscaler://handoff?id=\(id)&id=\(id)",
+                     "https://example.com/handoff?id=\(id)"] {
+            XCTAssertFalse(StudioViewModel.isHandoffLink(URL(string: text)!), text)
+        }
+    }
+
     func testRealPortableImportDecodesCopiedPixelsHistoryAndRequestsViewerUnderHeldGrant() async throws {
         let input = try RealPipelineImageFixture.makePNG(in: directory, name: "camera.png", width: 8, height: 6)
         let bytes = try Data(contentsOf: input)

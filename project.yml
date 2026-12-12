@@ -79,7 +79,6 @@ targets:
               public.filename-extension:
                 - truongnoiserhandoff
               public.mime-type: application/vnd.iantruong.noiser-handoff
-        NSPhotoLibraryUsageDescription: "TruongScaler requires access to your Photo Library to load full-resolution RAW, ProRAW, HEIC, and JPEG images for super-resolution."
         NSPhotoLibraryAddUsageDescription: "TruongScaler requires permission to save upscaled images to your Photo Library."
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:

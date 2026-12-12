@@ -3070,6 +3070,9 @@ public final class StudioViewModel {
     /// newer handoff supersedes the reservation. Every post-await decision re-checks that identity,
     /// so a late payload/error can neither resurrect an old session nor overwrite newer error state.
     public func handleIncomingHandoffURL(_ url: URL) {
+        // Any app or web page can open a truongscaler:// link. Only a well-formed handoff link may
+        // interrupt the open photo or a running batch; anything else is ignored.
+        guard url.isFileURL || Self.isHandoffLink(url) else { return }
         supersedeIncomingHandoffConsumptions()
         if isBatchProcessing {
             batchStopRequested = true
@@ -3089,6 +3092,15 @@ public final class StudioViewModel {
             self.handoffConsumeTasks.removeValue(forKey: operationID)
         }
         handoffConsumeTasks[operationID] = task
+    }
+
+    nonisolated static func isHandoffLink(_ url: URL) -> Bool {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              components.scheme?.lowercased() == SuiteCompanionApp.truongScaler.urlScheme,
+              components.host == "handoff",
+              let ids = components.queryItems?.filter({ $0.name == "id" }), ids.count == 1,
+              let value = ids[0].value else { return false }
+        return UUID(uuidString: value) != nil
     }
 
     /// Cancels and invalidates every previously accepted incoming handoff. The retained tasks remain

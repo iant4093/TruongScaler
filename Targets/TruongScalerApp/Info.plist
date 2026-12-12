@@ -43,8 +43,6 @@
 	</array>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>TruongScaler requires permission to save upscaled images to your Photo Library.</string>
-	<key>NSPhotoLibraryUsageDescription</key>
-	<string>TruongScaler requires access to your Photo Library to load full-resolution RAW, ProRAW, HEIC, and JPEG images for super-resolution.</string>
 	<key>NSSupportsLiveActivities</key>
 	<true/>
 	<key>NSSupportsLiveActivitiesFrequentUpdates</key>
