@@ -186,3 +186,5 @@ CodeQL analyzes the GitHub Actions workflows; the app is checked by the native c
 ├── .swiftlint.yml          Focused correctness rules
 └── README.md
 ```
+
+TruongScaler is licensed under the [MIT License](LICENSE).
