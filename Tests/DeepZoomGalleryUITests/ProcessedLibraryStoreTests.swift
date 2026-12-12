@@ -466,6 +466,27 @@ extension ProcessedLibraryStoreTests {
         let openedSibling = try await store.open(sibling, under: root)
         XCTAssertNotNil(openedSibling.originalURL)
     }
+    func testPermanentDeleteFreesOnlyOriginalsNothingStillNames() async throws {
+        let root = try folder("output"), store = ProcessedLibraryStore()
+        let original = try await store.archiveOriginal(at: source(), named: "camera.dng", under: root)
+        let record = try await store.publish(exportedURL: exported(), original: original, draft: draft(), under: root)
+        let sibling = try await store.publish(exportedURL: exported(), original: original, draft: draft(), under: root)
+        let archived = root.appendingPathComponent(original.relativePath)
+        try await store.trash(record: record, under: root)
+        let firstRows = try await store.trashed(under: root)
+        try await store.permanentlyDelete(try XCTUnwrap(firstRows.first), under: root)
+        ProcessedLibraryStore.removeUnusedOriginals(in: root, keeping: [])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: archived.path), "Another result still compares against it")
+        try await store.trash(record: sibling, under: root)
+        ProcessedLibraryStore.removeUnusedOriginals(in: root, keeping: [])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: archived.path), "Recently Deleted can still restore it")
+        let secondRows = try await store.trashed(under: root)
+        try await store.permanentlyDelete(try XCTUnwrap(secondRows.first), under: root)
+        ProcessedLibraryStore.removeUnusedOriginals(in: root, keeping: [original.sha256])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: archived.path), "A running job reads it")
+        ProcessedLibraryStore.removeUnusedOriginals(in: root, keeping: [])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: archived.path))
+    }
     func testRestoreConflictAndChangedTrashAreRefusedBeforeAnyMove() async throws {
         let root = try folder("output"), store = ProcessedLibraryStore()
         let original = try await store.archiveOriginal(at: source(), named: "source.dng", under: root)

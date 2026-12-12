@@ -792,6 +792,9 @@ public final class StudioViewModel {
             // Nothing resumes a job across launches, so every canvas, checkpoint, journal and staging
             // file left by an earlier process (stopped, failed or killed) is dead weight on disk.
             Self.discardWorkspaceFiles(in: dir, prefixes: Self.launchDiscardPrefixes)
+            // Share copies of full-size results outlive a share sheet only if the app was closed
+            // while it was open.
+            Self.discardWorkspaceFiles(in: FileManager.default.temporaryDirectory, prefixes: ["TruongScaler-share-"])
             // Photos received from TruongNoiser are private copies used only while they are open
             // (a processed result archives its own original in the output folder). This runs before
             // any incoming handoff of this launch is accepted.
@@ -3427,6 +3430,7 @@ extension StudioViewModel {
                 else { try await resultStore.restore(entry, under: selection.url) }
             }
         } catch { failure = "The operation could not finish. Remaining photos were kept: " + error.localizedDescription }
+        if request.permanent { try? await resultStore.removeUnusedOriginals(under: selection.url) }
         // A direct import or incoming handoff can supersede the viewer while filesystem work
         // drains. Its notice belongs to that newer photo, even though this root's list still reloads.
         if sessionGeneration == operationSession, outputSession === selection, outputGeneration == request.generation {

@@ -1,4 +1,5 @@
 import Foundation
+import os
 import CoreIngestion
 
 public struct OutputTrashEntry: Codable, Sendable, Identifiable, Equatable {
@@ -221,6 +222,70 @@ extension ProcessedLibraryStore {
             let directory = manifest.deletingLastPathComponent()
             if try FileManager.default.contentsOfDirectory(atPath: directory.path).isEmpty { try FileManager.default.removeItem(at: directory) }
         }
+    }
+    /// A comparison original is shared by every result made from the same photo. After a permanent
+    /// delete, an original that no saved result, recoverable result or interrupted save still names
+    /// is only taking space, so it goes too.
+    func removeUnusedOriginals(under root: URL) async throws {
+        try await io.run {
+            try Self.coordinatedWrite(root) { folder in
+                Self.removeUnusedOriginals(in: folder, keeping: Self.originalsArchivedThisLaunch.withLock { $0 })
+            }
+        }
+    }
+    nonisolated static func removeUnusedOriginals(in root: URL, keeping inUse: Set<String>) {
+        guard let directory = try? resolve("comparison-originals", under: root),
+              let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path), !names.isEmpty,
+              let referenced = referencedOriginalHashes(in: root) else { return }
+        for name in names {
+            let digest = (name as NSString).deletingPathExtension
+            guard digest.count == 64, digest.allSatisfy({ $0.isHexDigit && !$0.isUppercase }),
+                  !referenced.contains(digest), !inUse.contains(digest),
+                  let url = try? resolve("comparison-originals/" + name, under: root),
+                  (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
+                  (try? hash(url)) == digest else { continue }
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+    /// Every original digest named by a saved result, a Recently Deleted entry or an interrupted save.
+    /// Nil when any of those can't be read right now (for example a record still in iCloud), so
+    /// nothing is removed on a guess.
+    nonisolated static func referencedOriginalHashes(in root: URL) -> Set<String>? {
+        var digests = Set<String>()
+        func read<T: Decodable>(_ type: T.Type, _ url: URL) -> T? {
+            guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 256 * 1024,
+                  let data = try? Data(contentsOf: url) else { return nil }
+            return try? JSONDecoder().decode(type, from: data)
+        }
+        let fileManager = FileManager.default
+        if let metadata = try? resolve("metadata/originals", under: root), fileManager.fileExists(atPath: metadata.path) {
+            guard let enumerator = fileManager.enumerator(at: metadata, includingPropertiesForKeys: nil) else { return nil }
+            for case let file as URL in enumerator {
+                let name = file.lastPathComponent
+                if name.hasSuffix(".icloud") { return nil }
+                guard name.hasPrefix("TS_"), file.pathExtension == "json" else { continue }
+                guard let record = read(ProcessedPhotoRecord.self, file) else { return nil }
+                digests.insert(record.original.sha256)
+            }
+        }
+        if let staging = try? resolve(".staging", under: root),
+           let files = try? fileManager.contentsOfDirectory(atPath: staging.path) {
+            for name in files where name.hasSuffix(".pending.json") || name.hasSuffix(".icloud") {
+                guard !name.hasSuffix(".icloud"),
+                      let record = read(ProcessedPhotoRecord.self, staging.appendingPathComponent(name)) else { return nil }
+                digests.insert(record.original.sha256)
+            }
+        }
+        if let trash = try? resolve(".trash", under: root),
+           let folders = try? fileManager.contentsOfDirectory(atPath: trash.path) {
+            for folder in folders {
+                let directory = trash.appendingPathComponent(folder)
+                guard let contents = try? fileManager.contentsOfDirectory(atPath: directory.path), !contents.isEmpty else { continue }
+                guard let entry = read(OutputTrashEntry.self, directory.appendingPathComponent("entry.json")) else { return nil }
+                if let record = entry.record { digests.insert(record.original.sha256) }
+            }
+        }
+        return digests
     }
     nonisolated static func recoverTrash(in root: URL) throws {
         for entry in try readTrash(in: root) where entry.state != .trashed {

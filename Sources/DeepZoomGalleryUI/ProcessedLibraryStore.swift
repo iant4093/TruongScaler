@@ -85,6 +85,9 @@ enum ProcessedLibraryError: LocalizedError {
 /// holds independent input/output security-scope leases until each awaited operation drains.
 actor ProcessedLibraryStore {
     let io = BlockingIOOwner(label: "com.truongscaler.processed-library")
+    /// Originals archived by this process. A running job reads its input from the archived copy
+    /// before any record names it, so these are never treated as unused while the app is open.
+    static let originalsArchivedThisLaunch = OSAllocatedUnfairLock<Set<String>>(initialState: [])
 
     func validateWritableFolder(_ root: URL) async throws {
         try await io.run {
@@ -113,6 +116,7 @@ actor ProcessedLibraryStore {
                     try FileManager.default.createDirectory(at: stage.deletingLastPathComponent(), withIntermediateDirectories: true)
                     defer { try? FileManager.default.removeItem(at: stage) }
                     let copied = try Self.copyAndHash(input, to: stage)
+                    Self.originalsArchivedThisLaunch.withLock { _ = $0.insert(copied.sha) }
                     let ext = source.pathExtension.lowercased()
                     guard !ext.isEmpty, ext.count < 16, ext.allSatisfy({ $0.isLetter || $0.isNumber }) else {
                         throw ProcessedLibraryError.unsafePath
