@@ -149,6 +149,10 @@ def main():
                   "samples": samples}
         write_result(directory, label, result)
         print(json.dumps({key: value for key, value in result.items() if key != "samples"}))
+        if result["exitCode"]:
+            # The full log is only in the build/logs artifact; show its end in the job log too.
+            tail = (directory / (label + ".log")).read_text(errors="replace")[-12000:]
+            print(f"--- last lines of {label}.log ---\n{tail}", file=sys.stderr, flush=True)
         return result["exitCode"]
     finally:
         # Sampling/spawn errors must not abandon a command either. No reaping
