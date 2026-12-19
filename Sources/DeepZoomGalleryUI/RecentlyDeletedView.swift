@@ -98,7 +98,7 @@ public struct RecentlyDeletedView: View {
                 selected.formIntersection(Set(entries.map { $0.id.uuidString }))
                 if let id = focused, !entries.contains(where: { $0.id == id }) { focused = nil }
             }
-        }.tint(.white).preferredColorScheme(.dark)
+        }.appTheme(defaultTint: .white).preferredColorScheme(.dark)
     }
     private func confirmation(permanent: Bool) -> some View {
         GalleryTrashConfirmation(requestID: pending?.permanent == permanent ? pending?.id : nil,
