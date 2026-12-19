@@ -31,6 +31,9 @@ public struct OutputFolderSetupView: View {
                             .frame(minHeight: 44)
                     }
                 }
+                Section("Theme") {
+                    ThemePicker()
+                }
             }
             .navigationTitle("Save processed photos")
             .toolbar {
@@ -45,7 +48,7 @@ public struct OutputFolderSetupView: View {
             }
         }
         .preferredColorScheme(.dark)
-        .tint(.accentColor)
+        .appTheme(defaultTint: .accentColor)
     }
 }
 

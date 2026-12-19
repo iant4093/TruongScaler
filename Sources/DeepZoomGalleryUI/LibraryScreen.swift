@@ -314,7 +314,7 @@ public struct LibraryScreen: View {
             }
         }
         .preferredColorScheme(.dark)
-        .tint(.white)
+        .appTheme(defaultTint: .white)
         #if canImport(UIKit)
         .background {
             NativeIncomingHandoffViewerPresenter(requestID: viewerIsVisible ? nil : pendingIncomingViewerRequest) { id in
