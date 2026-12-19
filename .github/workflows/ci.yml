@@ -80,6 +80,8 @@ jobs:
     name: Lint, Mac tests, device build and analysis
     runs-on: xcode-27
     timeout-minutes: 65
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     env:
       TRUONGSCALER_BUILD_JOBS: "2"
       TRUONGSCALER_DERIVED_DATA: ${{ github.workspace }}/build/DerivedData
@@ -92,11 +94,17 @@ jobs:
         with:
           persist-credentials: false
       - name: Verify Xcode and SDK
+        id: version
         run: |
           xcodebuild -version
           sdk="$(xcrun --sdk iphoneos --show-sdk-version)"
           test "${sdk%%.*}" -ge 27
           printf 'TRUONGSCALER_BUILD_NUMBER=%s\n' "$((1000 + GITHUB_RUN_NUMBER))" >> "$GITHUB_ENV"
+          # Version is MAJOR.MINOR from the Xcode project (change those by hand) plus the build run number.
+          base="$(grep -m1 -oE 'MARKETING_VERSION = [0-9]+\.[0-9]+' TruongScaler.xcodeproj/project.pbxproj | grep -oE '[0-9]+\.[0-9]+$')"
+          test -n "$base"
+          printf 'TRUONGSCALER_MARKETING_VERSION=%s\n' "$base.$GITHUB_RUN_NUMBER" >> "$GITHUB_ENV"
+          echo "version=$base.$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
       # Lint and Mac-hosted tests share this job (one Mac instead of two).
       - name: SwiftLint
         run: bash scripts/lint.sh
@@ -159,15 +167,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.device.outputs.version }}
         run: |
           cd dist
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           sha256sum --check SHA256SUMS
           head_sha="$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq .object.sha)"
           if [ "$head_sha" != "$GITHUB_SHA" ]; then
             echo 'A newer commit is on main; its successful build will publish instead.'
             exit 0
           fi
-          tag="build-$GITHUB_RUN_NUMBER"
+          tag="v$VERSION"
           if gh release view "$tag" --json isDraft --jq .isDraft > existing-draft 2>/dev/null; then
             if [ "$(cat existing-draft)" = false ]; then
               echo 'This run already published its release.'
@@ -175,8 +185,8 @@ jobs:
             fi
           else
             gh release create "$tag" --draft --target "$GITHUB_SHA" \
-              --title "TruongScaler · Build $((1000 + GITHUB_RUN_NUMBER))" \
-              --notes "Built from $GITHUB_SHA after SwiftLint, regression tests, Xcode static analysis and workflow security checks. Download TruongScaler.ipa and sign it with your sideloading tool. This is an unsigned device IPA, not an App Store or TestFlight build. Checksums and matching crash symbols are attached."
+              --title "TruongScaler $VERSION" \
+              --notes "Build $((1000 + GITHUB_RUN_NUMBER)), built from $GITHUB_SHA after SwiftLint, regression tests, Xcode static analysis and workflow security checks. Download TruongScaler.ipa and sign it with your sideloading tool. This is an unsigned device IPA, not an App Store or TestFlight build. Checksums and matching crash symbols are attached."
           fi
           gh release upload "$tag" TruongScaler.ipa TruongScaler.dSYM.zip SHA256SUMS --clobber
           gh release edit "$tag" --draft=false --latest
