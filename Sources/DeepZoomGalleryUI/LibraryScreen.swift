@@ -245,6 +245,7 @@ public struct LibraryScreen: View {
                     .padding(.bottom, 8)
                 }
             }
+            .haptic(.success, trigger: viewModel.completedJobCount)
             .onChange(of: viewModel.gallerySelectionContext) { _, _ in selectedIDs = []; pendingTrash = nil; isSelecting = false }
             .onChange(of: viewModel.incomingHandoffViewerRequest, initial: true) { _, request in
                 pendingIncomingViewerRequest = request
@@ -368,6 +369,8 @@ public struct LibraryScreen: View {
             Spacer(minLength: 4)
             Text("\(selectedIDs.count)")
                 .monospacedDigit()
+                .rollingNumber(selectedIDs.count)
+                .haptic(.selection, trigger: selectedIDs.count)
             if viewModel.selectedCollection == .input {
                 Button { Task { await viewModel.batchProcessSelected(ids: selectedIDs) } } label: {
                     ViewerGlassIcon(symbol: "sparkles")

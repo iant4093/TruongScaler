@@ -520,6 +520,8 @@ public final class StudioViewModel {
     }
     /// True while this view model owns an execution or is draining one (including stopping).
     public private(set) var isProcessing: Bool = false
+    /// Goes up by one each time a photo finishes and is saved, for the done haptic.
+    public private(set) var completedJobCount = 0
     /// Distinct stopping state: Stop/reset requested, `requestGracefulPauseAndWait()`/cancellation has
     /// not reached the stable boundary yet. New runs are refused while this is true.
     public private(set) var isStopping: Bool = false
@@ -2389,6 +2391,7 @@ public final class StudioViewModel {
         }
         if stopRequestedForJobGeneration != generation { stopRequestedForJobGeneration = nil }
         self.errorMessage = saveError
+        if saveError == nil { completedJobCount += 1 }
         self.completedArtifacts = artifacts
         self.completedArtifactsGeneration = generation
         self.sourceBuffer = artifacts.sourceBuffer
