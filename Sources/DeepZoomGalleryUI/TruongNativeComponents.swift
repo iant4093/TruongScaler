@@ -138,6 +138,7 @@ public struct ProcessingProgressBarView: View {
                         }
                         Spacer(minLength: 2)
                         Text(progress.compactPercentText).font(.caption.monospacedDigit())
+                            .rollingNumber(progress.compactPercentText)
                         Image(systemName: "info.circle").font(.caption).foregroundStyle(.secondary)
                     }
                     .frame(minHeight: 44)

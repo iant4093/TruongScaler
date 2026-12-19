@@ -40,6 +40,7 @@ public struct RecentlyDeletedView: View {
                                 }
                             }
                             .padding(.horizontal, 3)
+                            .listMotion(value: viewModel.recentlyDeleted.count)
                             .coordinateSpace(name: "trash-selection")
                             .onPreferenceChange(GalleryCellFrames.self) { frames = $0 }
                             .background { GallerySelectionGesture(frames: frames, orderedIDs: viewModel.recentlyDeleted.map { $0.id.uuidString },
@@ -79,7 +80,10 @@ public struct RecentlyDeletedView: View {
                     .disabled(targets.isEmpty || pending != nil || !viewModel.canManageOutput || viewModel.recentlyDeleted.contains { targets.contains($0.id) && !$0.canRestore })
                     .background { confirmation(permanent: false) }
                     Spacer()
-                    if selecting { Text("\(selected.count)").monospacedDigit() }
+                    if selecting {
+                        Text("\(selected.count)").monospacedDigit().rollingNumber(selected.count)
+                            .haptic(.selection, trigger: selected.count)
+                    }
                     Spacer()
                     Button(focused != nil ? "Delete" : selecting ? "Delete Selected" : "Delete All", role: .destructive) {
                         pending = viewModel.trashManagementRequest(ids: targets, permanent: true)
