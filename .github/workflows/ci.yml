@@ -3,7 +3,10 @@ name: CI and IPA release
 on:
   push:
     branches: [main]
+    # README, docs and screenshot changes don't need a build.
+    paths-ignore: ["**.md", "docs/**", "LICENSE"]
   pull_request:
+    paths-ignore: ["**.md", "docs/**", "LICENSE"]
   workflow_dispatch:
 
 permissions:
@@ -39,28 +42,6 @@ jobs:
         with:
           category: /language:actions
 
-  logic:
-    name: SwiftLint and portable tests
-    runs-on: xcode-27
-    # The portable suite alone takes 17 to 19 minutes on these runners.
-    timeout-minutes: 35
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - name: SwiftLint
-        run: bash scripts/lint.sh
-      - name: Portable regression tests
-        run: bash scripts/verify-logic.sh
-      - name: Upload portable test logs
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: portable-test-logs
-          path: build/logs/
-          if-no-files-found: ignore
-          retention-days: 7
-
   native:
     name: Native Simulator tests
     runs-on: xcode-27
@@ -73,7 +54,17 @@ jobs:
         # Cold HAT-S CPU specialization and full photo-quality cases exceeded 60 minutes, and
         # normal runs take 66 to 90 minutes depending on the runner.
         timeout-minutes: 120
-        run: bash scripts/test.sh native
+        env:
+          # PRs skip the slow trained-model suite on the Simulator (the Mac-hosted tests still run it).
+          # Pushes to main run the full set before the IPA is published.
+          FULL: ${{ github.event_name != 'pull_request' }}
+        run: |
+          if [ "$FULL" = true ]; then
+            bash scripts/test.sh native
+          else
+            python3 scripts/run_bounded.py native-tests 8192 python3 scripts/run_native_tests.py \
+              --suite TruongScalerCoreTests --suite MMapCanvasTests --suite CoreIngestionTests --suite MetalColorEngineTests --suite DNGWriterBridgeTests --suite CoreExportTests --suite BackgroundJobManagerTests --suite DeepZoomGalleryUITests
+          fi
       - name: Upload native results and logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -86,9 +77,9 @@ jobs:
           retention-days: 7
 
   device:
-    name: Device build and static analysis
+    name: Lint, Mac tests, device build and analysis
     runs-on: xcode-27
-    timeout-minutes: 30
+    timeout-minutes: 65
     env:
       TRUONGSCALER_BUILD_JOBS: "2"
       TRUONGSCALER_DERIVED_DATA: ${{ github.workspace }}/build/DerivedData
@@ -106,6 +97,11 @@ jobs:
           sdk="$(xcrun --sdk iphoneos --show-sdk-version)"
           test "${sdk%%.*}" -ge 27
           printf 'TRUONGSCALER_BUILD_NUMBER=%s\n' "$((1000 + GITHUB_RUN_NUMBER))" >> "$GITHUB_ENV"
+      # Lint and Mac-hosted tests share this job (one Mac instead of two).
+      - name: SwiftLint
+        run: bash scripts/lint.sh
+      - name: Portable regression tests
+        run: bash scripts/verify-logic.sh
       - name: Unsigned Debug and Release app/widget builds and resource audits
         run: bash scripts/build.sh
       - name: Unsigned Simulator app/widget build and resource audit
@@ -148,7 +144,7 @@ jobs:
 
   release:
     name: Publish latest IPA
-    needs: [quality, logic, native, device]
+    needs: [quality, native, device]
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
